@@ -1,0 +1,32 @@
+# LibreChat MCP config snippet for the RocketChat read-only MCP server.
+#
+# The server URL is fixed server-side (set ROCKETCHAT_SERVER_URL in docker-compose.yaml).
+# Each LibreChat user provides only their personal Rocket.Chat User ID and Auth Token.
+#
+# How to get your credentials in Rocket.Chat:
+#   User ID:    My Account → Profile → (shown in the URL or via Admin > Users)
+#   Auth Token: My Account → Personal Access Tokens → Add New Token
+#
+# Paste this block into your LibreChat config under mcpServers:
+
+mcpServers:
+  rocketchat:
+    title: "Rocket.Chat"
+    description: "Search and summarize your Rocket.Chat channels and DMs"
+    type: streamable-http
+    # Adjust host/port to match your deployment:
+    url: "http://host.docker.internal:3011/mcp"
+    headers:
+      X-RocketChat-User-Id: "{{ROCKETCHAT_USER_ID}}"
+      X-RocketChat-Auth-Token: "{{ROCKETCHAT_AUTH_TOKEN}}"
+    customUserVars:
+      ROCKETCHAT_USER_ID:
+        title: "Rocket.Chat User ID"
+        description: >
+          Your personal Rocket.Chat User ID.
+          Find it under My Account → Profile, or ask your admin.
+      ROCKETCHAT_AUTH_TOKEN:
+        title: "Rocket.Chat Auth Token"
+        description: >
+          Your personal Rocket.Chat authentication token.
+          Create one under My Account → Personal Access Tokens → Add New Token.

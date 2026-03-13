@@ -1,0 +1,19 @@
+# Runs the read-only RocketChat MCP server over HTTP on port 3011 for LibreChat.
+#
+# ROCKETCHAT_SERVER_URL is fixed here by the admin — users never supply it.
+# Per-user auth (User ID + Auth Token) is passed via LibreChat MCP customUserVars
+# in request headers (X-RocketChat-User-Id, X-RocketChat-Auth-Token).
+#
+# See librechat.example.yaml for the matching LibreChat MCP config snippet.
+services:
+  rocketchat-mcp:
+    build: .
+    container_name: rocketchat-mcp
+    environment:
+      MCP_TRANSPORT: "streamable-http"
+      MCP_PORT: "3011"
+      MCP_HOST: "0.0.0.0"
+      ROCKETCHAT_SERVER_URL: "https://chat.yourcompany.com"  # <-- set this
+    ports:
+      - "3011:3011"
+    restart: unless-stopped

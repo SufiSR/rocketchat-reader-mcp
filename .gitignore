@@ -1,0 +1,20 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Log
+rocketchat_mcp.log
+
+# Runtime state and backups
+listener_state.json
+*.bak
+
+# Test output (may contain sensitive data)
+rooms_get_output.json
