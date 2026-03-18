@@ -1,12 +1,15 @@
-# RocketChat MCP — Read-Only for LibreChat
+# RocketChat MCP for LibreChat
 
-A read-only [MCP](https://modelcontextprotocol.io/) server that lets [LibreChat](https://www.librechat.ai/) users search, retrieve, and summarize messages from their Rocket.Chat workspace.
+An [MCP](https://modelcontextprotocol.io/) server that lets [LibreChat](https://www.librechat.ai/) users search, retrieve, and summarize messages from their Rocket.Chat workspace — and mark rooms as read.
 
 **What users can do:**
 - Summarize a channel or DM over a time period ("catch me up on #account-management from last week")
 - Search for mentions of a topic across all rooms ("where was Donald Trump mentioned?")
 - Read a DM conversation with a colleague
+- Check and read unread messages across all rooms
+- Mark rooms as read (single room or all at once)
 - Look up user information and room lists
+- Use natural language for any date ("last monday", "yesterday", "2 days ago") — no ISO 8601 required
 
 **What is intentionally disabled:** sending messages and creating channels.
 
@@ -99,6 +102,8 @@ When a user first uses the Rocket.Chat tool in LibreChat, they are prompted to e
 
 ## Tools
 
+### Read tools
+
 | Tool | Description |
 |------|-------------|
 | `list_users` | List all users in the workspace (username, name, email) |
@@ -106,9 +111,18 @@ When a user first uses the Rocket.Chat tool in LibreChat, they are prompted to e
 | `find_channel` | Find a room by name (partial or exact match). Returns room ID for use in other tools |
 | `get_user_info` | Get profile details for a specific user by username |
 | `get_channel_messages` | Get the most recent N messages in a room (newest-first) |
-| `get_room_messages_since` | Get all messages in a room since a timestamp — ideal for summaries |
-| `get_subscriptions_delta` | Get unread counts and mention counts per room since a timestamp |
+| `get_room_messages_since` | Get all messages in a room since a date — ideal for summaries |
+| `get_unread_messages` | Fetch all unread messages for the authenticated user, grouped by room |
+| `get_subscriptions_delta` | Get unread counts and mention counts per room since a date |
 | `search_messages` | Full-text search across all rooms or a specific room, with optional date and user filters |
+| `normalize_date` | Resolve any date expression to ISO 8601 UTC (useful for confirming natural-language dates) |
+
+### Write tools
+
+| Tool | Description |
+|------|-------------|
+| `mark_room_as_read` | Mark all messages in a single room as read |
+| `mark_multiple_rooms_as_read` | Mark multiple rooms as read in one call |
 
 ### `search_messages` — disambiguation
 
@@ -137,13 +151,19 @@ To skip disambiguation entirely, pass `room_id` directly instead of `room_name`.
 ```
 "Give me a summary of what happened in #account-management this week"
 ```
-The AI calls `find_channel("account-management")`, then `get_room_messages_since(room_id, since_ts="2026-03-06T00:00:00Z")`.
+The AI calls `find_channel("account-management")`, then `get_room_messages_since(room_id, since_ts="last monday")`.
 
 **Search for a topic across all channels:**
 ```
 "In which channels was Donald Trump mentioned and what was said?"
 ```
 The AI calls `search_messages(query="Donald Trump")`.
+
+**Search with a date range in natural language:**
+```
+"Show me all messages about the budget from last week"
+```
+The AI calls `search_messages(query="budget", date_from="last monday", date_to="last friday")`.
 
 **Catch up on a DM:**
 ```
@@ -155,7 +175,13 @@ The AI calls `find_channel("Alex Schuessler")` to get the DM room ID, then `get_
 ```
 "Which channels had the most activity last week?"
 ```
-The AI calls `get_subscriptions_delta(updated_since="2026-03-06T00:00:00Z")` to see unread counts per room.
+The AI calls `get_subscriptions_delta(updated_since="last monday")` to see unread counts per room.
+
+**Read and mark unread messages:**
+```
+"Show me what I missed and mark everything as read"
+```
+The AI calls `get_unread_messages()`, presents the summary, then calls `mark_multiple_rooms_as_read(room_ids=[...])` after the user confirms.
 
 ---
 

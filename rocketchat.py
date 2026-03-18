@@ -1,11 +1,18 @@
 """
-RocketChat MCP Server — read-only information retrieval for LibreChat users.
+RocketChat MCP Server for LibreChat users.
 
 Runs as a streamable-http MCP server (Docker). Credentials are split:
   - Server URL: set once server-side via ROCKETCHAT_SERVER_URL env var (admin-configured).
   - Per-user auth: passed via LibreChat MCP customUserVars in HTTP request headers:
       X-RocketChat-User-Id      — your Rocket.Chat user ID
       X-RocketChat-Auth-Token   — your Rocket.Chat personal access token
+
+Capabilities:
+  - Search, retrieve, and summarize messages from channels and DMs
+  - Read unread messages grouped by room
+  - Mark rooms as read
+  - Natural-language date input: all date parameters accept expressions like
+    "last monday", "yesterday", "2 days ago" in addition to ISO 8601 strings
 
 Env vars (server-side, set in docker-compose.yaml by admin):
   ROCKETCHAT_SERVER_URL  — Rocket.Chat URL (e.g. https://chat.company.com)
@@ -22,11 +29,13 @@ import functools
 import inspect
 import logging
 import os
+import re
 import sys
 
 from datetime import datetime, timezone
 from typing import Any
 
+import dateparser
 import httpx
 from mcp.server.fastmcp import FastMCP
 
@@ -97,6 +106,14 @@ Find messages in a specific channel:
 Read a DM with a colleague:
 1. find_channel("Alex Schuessler") → get the DM room_id
 2. get_channel_messages(room_id, count=50) → read the conversation
+
+Read and summarize unread messages:
+1. get_unread_messages() → returns all unread messages grouped by room with full text
+2. Summarize each room's content directly from the returned messages (no extra tool call needed)
+3. After presenting the summary, ALWAYS ask:
+   "Would you like me to mark any of these rooms as read?"
+4. If the user confirms → mark_room_as_read(room_id=...) for a single room, or
+   mark_multiple_rooms_as_read(room_ids=[...]) to mark all confirmed rooms at once
 
 **Disambiguation rule:**
 If a tool returns a response starting with "AMBIGUOUS:", present the listed options to the user
@@ -348,6 +365,32 @@ def _history_endpoint_for_room_type(room_type: str) -> str | None:
     return None
 
 
+async def _fetch_room_history(
+    client: "RocketChatAPI",
+    room_id: str,
+    room_type: str,
+    oldest: str | None,
+    max_per_page: int = 50,
+) -> list[dict]:
+    """Fetch all messages with text from a room since `oldest`, handling pagination."""
+    endpoint = _history_endpoint_for_room_type(room_type)
+    if not endpoint:
+        return []
+    messages: list[dict] = []
+    offset = 0
+    while True:
+        params: dict = {"roomId": room_id, "count": max_per_page, "offset": offset}
+        if oldest:
+            params["oldest"] = oldest
+        resp = await client.async_request("GET", endpoint, params=params)
+        batch = [m for m in (resp.get("messages") or []) if m.get("msg")]
+        messages.extend(batch)
+        if len(batch) < max_per_page:
+            break
+        offset += max_per_page
+    return messages
+
+
 def _normalize_ts(ts: Any) -> str:
     """Normalize Rocket.Chat timestamp field to ISO string."""
     if isinstance(ts, dict):
@@ -363,6 +406,57 @@ def _normalize_ts(ts: Any) -> str:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_date_input(value: str, end_of_day: bool = False) -> str:
+    """Normalize any date expression to ISO 8601 UTC (e.g. '2026-03-10T00:00:00.000Z').
+
+    Accepts ISO 8601 strings directly (fast path) or natural language via dateparser:
+    'monday', 'last week', 'yesterday', '2 days ago', '06.03.2026', etc.
+
+    end_of_day: if True and no explicit time was given, uses 23:59:59 instead of 00:00:00.
+                Useful for upper-bound (date_to) parameters.
+
+    Raises ValueError if the expression cannot be parsed.
+    """
+    value = value.strip()
+    if not value:
+        raise ValueError("Date expression must not be empty.")
+
+    # Detect whether the input carries an explicit time component
+    has_explicit_time = bool(re.search(r"T\d|(\b\d{1,2}:\d{2})", value))
+
+    # Fast path: already a valid ISO string
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        dt = dt.astimezone(timezone.utc)
+        if end_of_day and not has_explicit_time:
+            dt = dt.replace(hour=23, minute=59, second=59)
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    except ValueError:
+        pass
+
+    # Natural-language fallback via dateparser
+    dt = dateparser.parse(
+        value,
+        settings={
+            "PREFER_DATES_FROM": "past",
+            "RETURN_TIME_AS_PERIOD": False,
+            "TIMEZONE": "UTC",
+            "RETURN_AS_TIMEZONE_AWARE": True,
+            "PREFER_DAY_OF_MONTH": "first",
+        },
+    )
+    if dt is None:
+        raise ValueError(
+            f"Could not parse '{value}' as a date. "
+            "Use ISO 8601 (e.g. '2026-03-06') or natural language "
+            "like 'last monday', 'yesterday', '2 days ago'."
+        )
+    dt = dt.astimezone(timezone.utc)
+    if end_of_day and not has_explicit_time:
+        dt = dt.replace(hour=23, minute=59, second=59)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
 def log_tool_io(fn: Any) -> Any:
@@ -555,6 +649,26 @@ async def get_user_info(username: str) -> str:
 
 @mcp.tool()
 @log_tool_io
+async def normalize_date(date_expression: str) -> str:
+    """Normalize any date or time expression to ISO 8601 UTC format.
+
+    Use this to resolve and confirm a user's natural-language date before passing it
+    to other tools (get_room_messages_since, search_messages, get_subscriptions_delta).
+
+    Args:
+        date_expression: Any date expression, e.g. "monday", "last week", "yesterday",
+                         "2 days ago", "06.03.2026", "2026-03-06", or a full ISO string.
+
+    Returns the normalized ISO 8601 UTC timestamp, e.g. "2026-03-10T00:00:00.000Z"."""
+    try:
+        result = _parse_date_input(date_expression)
+        return f'"{date_expression}" → {result}'
+    except ValueError as e:
+        return f"Could not parse date: {e}"
+
+
+@mcp.tool()
+@log_tool_io
 async def get_subscriptions_delta(updated_since: str = "") -> str:
     """Get subscription updates (unread counts, mentions) per room since a timestamp.
 
@@ -562,12 +676,18 @@ async def get_subscriptions_delta(updated_since: str = "") -> str:
     deciding which ones to read in detail.
 
     Args:
-        updated_since: ISO 8601 timestamp (e.g. "2026-03-06T00:00:00.000Z"). Empty returns
-                       the latest full subscription state."""
+        updated_since: Date lower bound. Accepts ISO 8601 ("2026-03-06T00:00:00.000Z") or
+                       natural language ("monday", "last week", "yesterday", "2 days ago").
+                       Empty returns the latest full subscription state."""
     client = await get_client()
     if isinstance(client, str):
         return client
     try:
+        if updated_since:
+            try:
+                updated_since = _parse_date_input(updated_since)
+            except ValueError as e:
+                return f"Invalid date for updated_since: {e}"
         params = {"updatedSince": updated_since} if updated_since else None
         result = await client.async_request("GET", "subscriptions.get", params=params)
         updates = result.get("update") or []
@@ -603,6 +723,95 @@ async def get_subscriptions_delta(updated_since: str = "") -> str:
 
 @mcp.tool()
 @log_tool_io
+async def get_unread_messages(max_messages_per_room: int = 50) -> str:
+    """Return all unread messages for the authenticated user, grouped by room.
+
+    Calls subscriptions.get, filters rooms where unread > 0 or alert is set,
+    then fetches messages since the last-seen timestamp (subscription.ls) for
+    each room. System events and messages without text are excluded.
+
+    Args:
+        max_messages_per_room: Page size for history requests (default 50).
+                               Pagination runs automatically until all unread
+                               messages are retrieved.
+
+    After presenting this result, always ask the user:
+    "Would you like me to mark any of these rooms as read?"
+    Then use mark_room_as_read or mark_multiple_rooms_as_read accordingly."""
+    client = await get_client()
+    if isinstance(client, str):
+        return client
+    try:
+        result = await client.async_request("GET", "subscriptions.get")
+        subs = result.get("update") or []
+        unread_subs = [s for s in subs if s.get("unread", 0) > 0 or s.get("alert")]
+
+        if not unread_subs:
+            return "No unread messages."
+
+        total_unread = 0
+        room_blocks: list[str] = []
+        errors: list[str] = []
+
+        for sub in unread_subs:
+            rid = sub.get("rid")
+            room_type = sub.get("t", "")
+            room_name = sub.get("fname") or sub.get("name") or rid or "Unknown"
+            unread_count = sub.get("unread", 0)
+            ls = sub.get("ls")
+
+            if not rid or room_type not in {"c", "p", "d"}:
+                continue
+
+            total_unread += unread_count
+
+            oldest = _normalize_ts(ls) if ls else None
+            ls_note = "" if ls else " (unread boundary unknown — ls missing)"
+
+            try:
+                messages = await _fetch_room_history(
+                    client, rid, room_type, oldest, max_messages_per_room
+                )
+            except Exception as e:
+                errors.append(f"  - {room_name}: {e}")
+                continue
+
+            type_label = ROOM_TYPE_LABELS.get(room_type, room_type)
+            header = f"── [{type_label}] {room_name} ({unread_count} unread){ls_note} ──"
+
+            if not messages:
+                room_blocks.append(f"{header}\n(no text messages — may be system events only)")
+                continue
+
+            messages_sorted = sorted(messages, key=lambda m: _normalize_ts(m.get("ts")))
+            msg_lines = []
+            for msg in messages_sorted:
+                ts = _normalize_ts(msg.get("ts"))
+                user = (msg.get("u") or {}).get("username", "Unknown")
+                text = msg.get("msg", "")
+                msg_lines.append(f"[{ts}] {user}: {text}")
+
+            room_blocks.append(header + "\n" + "\n".join(msg_lines))
+
+        if not room_blocks and not errors:
+            return "No unread messages with text content found."
+
+        out_parts = [f"Total unread: {total_unread} message(s) across {len(room_blocks)} room(s)\n"]
+        out_parts.extend(room_blocks)
+
+        if errors:
+            out_parts.append(
+                f"\nNote: {len(errors)} room(s) could not be fetched (skipped):\n" + "\n".join(errors)
+            )
+
+        return "\n\n".join(out_parts)
+    except Exception as e:
+        main_logger.exception("Error in get_unread_messages")
+        return _tool_error(e)
+
+
+@mcp.tool()
+@log_tool_io
 async def get_room_messages_since(
     room_id: str,
     since_ts: str,
@@ -613,7 +822,8 @@ async def get_room_messages_since(
 
     Args:
         room_id: Room ID from find_channel or list_all_rooms.
-        since_ts: ISO 8601 lower bound (e.g. "2026-03-06T00:00:00Z" for one week ago).
+        since_ts: Date lower bound. Accepts ISO 8601 ("2026-03-06T00:00:00Z") or natural
+                  language ("monday", "last week", "yesterday", "2 days ago").
         room_type: Optional room type (d/c/p). Resolved automatically if omitted.
         count: Max messages to fetch (default 50, max 100).
 
@@ -622,6 +832,10 @@ async def get_room_messages_since(
     if isinstance(client, str):
         return client
     try:
+        try:
+            since_ts = _parse_date_input(since_ts)
+        except ValueError as e:
+            return f"Invalid date for since_ts: {e}"
         count = min(max(count, 1), 100)
         resolved_type = room_type.strip().lower() if room_type else ""
         if resolved_type not in {"d", "c", "p"}:
@@ -725,8 +939,10 @@ async def search_messages(
         room_name: Fuzzy room name — triggers disambiguation if multiple rooms match.
                    If exactly one room matches, it is used directly.
         username: Optional. Filter results to messages from this exact username.
-        date_from: Optional ISO date lower bound, e.g. "2026-03-06" or "2026-03-06T00:00:00Z".
-        date_to: Optional ISO date upper bound, e.g. "2026-03-13".
+        date_from: Optional date lower bound. Accepts ISO 8601 ("2026-03-06") or natural
+                   language ("last monday", "yesterday", "2 days ago").
+        date_to: Optional date upper bound. Accepts ISO 8601 ("2026-03-13") or natural
+                 language ("today", "last friday"). Defaults to end of the specified day.
         max_results_per_room: Max results per room when searching across all rooms (default 10).
 
     Returns aggregated results sorted chronologically:
@@ -742,19 +958,18 @@ async def search_messages(
     # Parse optional date bounds
     dt_from: datetime | None = None
     dt_to: datetime | None = None
-    try:
-        if date_from:
-            raw = date_from.strip()
-            if "T" not in raw:
-                raw += "T00:00:00Z"
-            dt_from = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if date_to:
-            raw = date_to.strip()
-            if "T" not in raw:
-                raw += "T23:59:59Z"
-            dt_to = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError as e:
-        return f"Invalid date format: {e}. Use ISO 8601, e.g. '2026-03-06' or '2026-03-06T00:00:00Z'."
+    if date_from:
+        try:
+            dt_from = datetime.fromisoformat(_parse_date_input(date_from).replace("Z", "+00:00"))
+        except ValueError as e:
+            return f"Invalid date_from: {e}"
+    if date_to:
+        try:
+            dt_to = datetime.fromisoformat(
+                _parse_date_input(date_to, end_of_day=True).replace("Z", "+00:00")
+            )
+        except ValueError as e:
+            return f"Invalid date_to: {e}"
 
     try:
         # Resolve target rooms
@@ -887,6 +1102,71 @@ async def search_messages(
     except Exception as e:
         main_logger.exception("Error in search_messages")
         return _tool_error(e)
+
+
+# ---------------------------------------------------------------------------
+# Write tools
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+@log_tool_io
+async def mark_room_as_read(room_id: str) -> str:
+    """Mark all messages in a room as read for the authenticated user.
+
+    Uses POST /api/v1/subscriptions.read.
+
+    IMPORTANT: Only call this tool after the user has explicitly confirmed
+    they want the room marked as read. Never call it proactively.
+
+    Args:
+        room_id: Room ID to mark as read (from get_unread_messages output)."""
+    client = await get_client()
+    if isinstance(client, str):
+        return client
+    try:
+        await client.async_request(
+            "POST", "subscriptions.read",
+            json_data={"rid": room_id},
+        )
+        return f"Room {room_id} marked as read."
+    except Exception as e:
+        main_logger.exception("Error marking room %s as read", room_id)
+        return _tool_error(e)
+
+
+@mcp.tool()
+@log_tool_io
+async def mark_multiple_rooms_as_read(room_ids: list[str]) -> str:
+    """Mark multiple rooms as read in one call. Calls subscriptions.read for each room.
+
+    IMPORTANT: Only call after the user has explicitly confirmed they want
+    all listed rooms marked as read.
+
+    Args:
+        room_ids: List of room IDs to mark as read (from get_unread_messages output)."""
+    client = await get_client()
+    if isinstance(client, str):
+        return client
+
+    succeeded: list[str] = []
+    failed: list[str] = []
+
+    for room_id in room_ids:
+        try:
+            await client.async_request(
+                "POST", "subscriptions.read",
+                json_data={"rid": room_id},
+            )
+            succeeded.append(room_id)
+        except Exception as e:
+            failed.append(f"  - {room_id}: {e}")
+
+    lines = [f"Marked {len(succeeded)} of {len(room_ids)} room(s) as read."]
+    if succeeded:
+        lines.append("Succeeded: " + ", ".join(succeeded))
+    if failed:
+        lines.append(f"Failed ({len(failed)}):\n" + "\n".join(failed))
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
